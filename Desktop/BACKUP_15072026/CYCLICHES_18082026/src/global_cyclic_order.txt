@@ -1,0 +1,364 @@
+// if queue order, size, and dequeue count are unstable, the only reliable signal is per-request metadata plus a global cycle generation.
+
+/*
+1) Add a global cycle generation
+Keep one shared cycle_id for the retry system, e.g.:
+
+global_cycle_id
+increments when you begin a new “full pass”
+wraps modulo 3 if you only allow 3 rounds
+Example:
+
+cycle 1 = first attempt round
+cycle 2 = second attempt round
+cycle 3 = third attempt round
+2) Add per-request cycle tracking
+Extend your request context with:
+
+last_seen_cycle
+attempt_round or cycle_count
+Every time a request is dequeued for processing:
+
+if ctx.last_seen_cycle != global_cycle_id
+set ctx.last_seen_cycle = global_cycle_id
+increment ctx.attempt_round
+mark this request as seen in the current cycle
+That way, each request carries its own notion of which cycle it was last attempted in.
+
+3) Detect “full cycle completed”
+Track the set of current pending requests for the cycle:
+
+when a new cycle begins:
+snapshot all pending request IDs from your queues/active contexts
+store them in a pending_cycle_set
+when a request is processed:
+remove its request ID from pending_cycle_set
+when pending_cycle_set becomes empty:
+the full cycle is complete
+This is the robust invariant:
+
+“every active request at cycle start has now been attempted at least once”
+4) Handle requests that leave or re-enter the queue
+If a request succeeds or is terminally removed, remove it from the pending set immediately.
+If a request is requeued within the same cycle, its last_seen_cycle stays the same, so it is not counted twice.
+If a new request enters after the cycle started, either:
+include it only in the next cycle, or
+add it to the current pending set if you want “new arrivals count too”
+5) Use cycle count for max retries
+If you want “up to 3 cyclic rounds”, use:
+
+ctx.attempt_round
+increment only when a request enters a new global_cycle_id
+if ctx.attempt_round > 3, stop retrying that request
+Practical mapping to your code
+In FuotaRequestContext, add fields such as:
+
+int last_seen_cycle = 0;
+int attempt_round = 0;
+In your queue manager / Fuota class add :
+
+    int global_cycle_id = 1;
+a std::unordered_set<int> cycle_pending_ids;
+In process_fuota_queue() or dequeue logic :
+
+    when request is taken,
+    update its cycle metadata
+    remove it from cycle_pending_ids
+    if set empties,
+    increment global_cycle_id
+
+*/
+
+//Note:during RF fuota if rf device timeouts exceeded re-queue to the queue with that state info store it into a .json then remaing requests complete then back to that request dequeue & load previous state info and irrespective of that ,then start from gateway path silence then entire network silence upon success jump to the image transfer state with the help of previous state info.but here.
+
+
+bool Fuota::requeue_current_fuota_request_for_retry(int fallback_request_id)
+{
+    client.print_and_log(
+        "(%s) -> [REQUEUE] Attempting to requeue current FUOTA request for retry\n",
+        client.gateway_id);
+
+    /*
+     * This function should be called while the current FUOTA request/state is
+     * not being modified by another thread. queue_mutex only protects queues.
+     */
+
+    FuotaRequestContext* ctx = this->get_current_request_context();
+
+    int req_id = -1;
+    if (ctx != nullptr)
+    {
+        req_id = ctx->request_id;
+    }
+
+    /*
+     * Try to extract the request ID from the command if the context does not
+     * contain a valid ID.
+     */
+    if (req_id <= 0 && !this->cmd_bytes.empty())
+    {
+        try
+        {
+            const std::string cmd_str(
+                this->cmd_bytes.begin(),
+                this->cmd_bytes.end());
+
+            const std::size_t separator = cmd_str.find(':');
+            const std::string request_id_str =
+                cmd_str.substr(0, separator);
+
+            std::size_t parsed_chars = 0;
+            const int parsed_id = std::stoi(request_id_str, &parsed_chars);
+
+            if (parsed_chars == request_id_str.size() && parsed_id > 0)
+            {
+                req_id = parsed_id;
+            }
+        }
+        catch (const std::exception&)
+        {
+            req_id = -1;
+        }
+    }
+
+    /*
+     * Use the fallback only if the current request ID is invalid.
+     * Change <= 0 to < 0 if zero is a valid request ID in your system.
+     */
+    if (req_id <= 0 && fallback_request_id > 0)
+    {
+        req_id = fallback_request_id;
+
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Using fallback request_id=%d\n",
+            client.gateway_id,
+            req_id);
+    }
+
+    if (req_id <= 0)
+    {
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Unable to determine a valid request_id; "
+            "aborting requeue\n",
+            client.gateway_id);
+
+        return false;
+    }
+
+    /*
+     * A context may be missing during disconnect recovery. Create one so that
+     * the request can still be tracked.
+     */
+    if (ctx == nullptr)
+    {
+        ctx = this->create_request_context(req_id);
+
+        if (ctx != nullptr)
+        {
+            client.print_and_log(
+                "(%s) -> [REQUEUE] Created request context for request_id=%d\n",
+                client.gateway_id,
+                req_id);
+        }
+    }
+
+    /*
+     * This is diagnostic only. The database retry limit remains responsible
+     * for deciding final failure.
+     */
+    if (ctx != nullptr && ctx->cycle_attempts >= MAX_RETRY_CYCLES)
+    {
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Request %d reached internal retry budget "
+            "(%d/%d); preserving it for DB-level retry handling\n",
+            client.gateway_id,
+            req_id,
+            ctx->cycle_attempts,
+            MAX_RETRY_CYCLES);
+    }
+
+    /*
+     * Resolve the command to enqueue.
+     */
+    std::vector<uint8_t> command_to_enqueue = this->cmd_bytes;
+
+    if (command_to_enqueue.empty())
+    {
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Command bytes are empty for request %d; "
+            "trying DB fallback\n",
+            client.gateway_id,
+            req_id);
+
+        std::string db_cmd;
+        if (client.get_request_command_by_id(req_id, db_cmd) &&
+            !db_cmd.empty())
+        {
+            command_to_enqueue.assign(db_cmd.begin(), db_cmd.end());
+
+            client.print_and_log(
+                "(%s) -> [REQUEUE] Reconstructed command from DB for request "
+                "%d (len=%zu)\n",
+                client.gateway_id,
+                req_id,
+                db_cmd.size());
+        }
+    }
+
+    if (command_to_enqueue.empty())
+    {
+        /*
+         * No command can be queued. The current resume state has not been
+         * destroyed, so report this as a preserved-state operation.
+         */
+        client.print_and_log(
+            "(%s) -> [REQUEUE] No command available for request %d; "
+            "preserving resume state without queueing\n",
+            client.gateway_id,
+            req_id);
+
+        return true;
+    }
+
+    /*
+     * Persist resume state before placing the request back in a queue.
+     * Do not overwrite terminal states with a resumable state.
+     */
+    if (this->ondemand_fuota_state !=
+            FUOTA_STATE::FW_IMAGE_ENDOF_PAGE_TRANSFER &&
+        this->ondemand_fuota_state !=
+            FUOTA_STATE::NEW_FWIMAGE_CRC_CALCULATE)
+    {
+        client.print_and_log(
+            "(%s) -> [PERSIST-REQUEUE] Persisting resume state for request "
+            "%d, state=%u\n",
+            client.gateway_id,
+            req_id,
+            this->ondemand_fuota_state);
+
+        this->persist_fuota_resume_state(req_id);
+    }
+
+    /*
+     * A resume request must stay in the resume queue. Do not redirect it to
+     * the normal queue merely because normal work is pending.
+     */
+    const bool use_resume_queue =
+        this->resume_fuota_flag || this->resume_post_initiation;
+
+    int current_requeue_count = 0;
+    std::size_t pending_queue_size = 0;
+
+    try
+    {
+        /*
+         * Update history and enqueue as one logical operation.
+         */
+        {
+            std::lock_guard<std::mutex> history_lock(
+                requeue_history_mutex);
+
+            current_requeue_count =
+                ++requeue_history[req_id];
+        }
+
+        {
+            std::lock_guard<std::mutex> queue_lock(
+                client.queue_mutex);
+
+            auto& target_queue = use_resume_queue
+                ? client.RF_RESUMEQUEUE
+                : client.RF_ONDEMANDQUEUE;
+
+            if (target_queue.size() >= MQTTClient::MAX_QUEUE_SIZE)
+            {
+                client.print_and_log(
+                    "(%s) -> [REQUEUE] %s queue is full; refusing to "
+                    "requeue request %d to avoid dropping another request\n",
+                    client.gateway_id,
+                    use_resume_queue ? "Resume" : "Normal",
+                    req_id);
+
+                /*
+                 * Roll back the diagnostic count because this request was not
+                 * actually queued.
+                 */
+                {
+                    std::lock_guard<std::mutex> history_lock(
+                        requeue_history_mutex);
+
+                    auto it = requeue_history.find(req_id);
+                    if (it != requeue_history.end() &&
+                        it->second > 0)
+                    {
+                        --it->second;
+                    }
+                }
+
+                return false;
+            }
+
+            target_queue.emplace(std::move(command_to_enqueue));
+
+            pending_queue_size =
+                client.RF_RESUMEQUEUE.size() +
+                client.RF_ONDEMANDQUEUE.size();
+        }
+
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Request %d queued successfully "
+            "(queue=%s, requeue_count=%d, pending_queue_size=%zu)\n",
+            client.gateway_id,
+            req_id,
+            use_resume_queue ? "resume" : "normal",
+            current_requeue_count,
+            pending_queue_size);
+    }
+    catch (const std::exception& ex)
+    {
+        client.print_and_log(
+            "(%s) -> [REQUEUE] Failed to queue request %d: %s\n",
+            client.gateway_id,
+            req_id,
+            ex.what());
+
+        /*
+         * The enqueue did not complete, so do not leave a false diagnostic
+         * increment behind.
+         */
+        {
+            std::lock_guard<std::mutex> history_lock(
+                requeue_history_mutex);
+
+            auto it = requeue_history.find(req_id);
+            if (it != requeue_history.end() &&
+                it->second > 0)
+            {
+                --it->second;
+            }
+        }
+
+        return false;
+    }
+
+    /*
+     * Update the context only after successful queue insertion.
+     */
+    if (ctx != nullptr)
+    {
+        ctx->requeue_count = current_requeue_count;
+        ctx->disconnect_retry_count = 0;
+
+        this->ondemand_fuota_update_status(
+            FuotaProgStatus::RE_ENQUEUE_REQUEST,
+            6, // Re-Queue Request
+            ctx->request_id);
+
+        client.print_and_log(
+            "(%s) -> [DISCONNECT-RETRY] Reset disconnect_retry_count "
+            "after requeue for request %d\n",
+            client.gateway_id,
+            req_id);
+    }
+    return true;
+}

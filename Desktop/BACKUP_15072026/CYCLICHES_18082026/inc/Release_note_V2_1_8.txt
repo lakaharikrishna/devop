@@ -1,0 +1,29 @@
+Release Note AMI 2.0 V.2.1.8 V.1.0
+
+MODULE HES:
+	RF FUOTA:
+		1. Upon RF Timeout re-enqueue the currrent request and later '2' attempts for that requested device we'll re-initiate the Fuota.For the respective request update status as RE_QUEUE REQUEST with error code of 0x06 means as waitfor re-initiate.
+		
+		2.If the RF FUOTA Requests are in a Queue. When the first-requested meter servue time gateway disconnect and reconnect's resume for that requested target device respective requestid we'll servu that device as '3' times and remaining queue /list of requests also updating as not served instedof gateway disconnection. 
+		
+		
+		
+(HES Module | RF FUOTA)
+Version: V2.1.8 / V1.0
+
+1.RF Timeout Handling
+On RF timeout, the current request is re-queued and retried up to two times. If needed, the FUOTA process is re-initiated for the respective device. The request status is updated to “RE-QUEUE REQUEST” with error code 0x06 (indicating wait for re-initiation).
+
+2.Queue Handling During Gateway Reconnection
+If the gateway disconnects and reconnects while processing queued FUOTA requests, the system resumes from the affected request ID. The target device is retried up to 3 times. Remaining queued requests are marked as not served due to the disconnection. After completing the 3 retry attempts for the current request, the system dequeues and processes the remaining pending requests.
+
+
+Bug 262 - RF FUOTA upgrade failed for Request ID: 446. After Retry-1 received no response, HES should have moved to Retry-2, but instead it incorrectly marked the retries as completed and disconnected the gateway. 
+replay: Implemented proper retry sequence handling to ensure progression to subsequent retries.
+
+Bug 338 - RF FUOTA upgrade failed for Request ID: 755. After three timeout responses on the primary path, HES switched to the alternate path but incorrectly retried the file transfer on the primary path instead of continuing on the alternate path.
+replay: Corrected path handling to ensure file transfer continues on the selected alternate path.
+
+Bug 348 - RF FUOTA upgrade failed at the Parent read stage. HES updated the status to FUOTA Failed, but the HES repeatedly triggered Network Unsilence every minute after returning to the Idle state. This behavior continued until the gateway was disconnected.
+replay: Fixed state transition logic to prevent repeated triggers and ensure stable idle behavior.
+

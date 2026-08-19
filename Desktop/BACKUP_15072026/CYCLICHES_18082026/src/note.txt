@@ -1,0 +1,54 @@
+Page/Subpage Mismatch Detected
+    ↓
+Call rffuota_read_lastsector_page_and_subpage_status()
+    ↓
+Internal retry loop (MAX_RETRY = 3 attempts)
+    ↓
+    ├─ Success → Reset failure counter, return valid status
+    │
+    └─ Failure after 3 attempts → Increment failure counter
+        ├─ Count < 3 → Return to caller, let normal retry happen
+        │
+        └─ Count = 3 → CRITICAL EXIT
+            ├─ Update status: FUOTA_FAILED with error=1
+            ├─ Clear waiting_for_response flag
+            ├─ Stop retry context
+            └─ Call handle_fuota_completion()
+                └─ Check queue and process next request OR
+                └─ Transition to NETWORK_UNSILENCE if queue empty
+
+
+ NETWORK_SILENCE success response received at 20:04:35.217
+   └─> waiting_for_response is still TRUE
+
+2. FSM transitions to next state and calls wait_after_flash(30)
+   └─> But waiting_for_response hasn't been cleared yet!
+
+3. During the 30-second wait, the next command (GET_SECTOR_READ) 
+   tries to call write_to_client()
+   └─> The check at line 2000 finds waiting_for_response = true
+   └─> Enters the blocking loop (lines 2014-2019)
+   └─> Sleeps 100ms × 120 times = 12 seconds
+   └─> Finally times out and clears waiting_for_response
+
+4. TX is delayed ~12 seconds (or whatever timeout value applies)
+
+clear waiting_for_response BEFORE wait_after_flash to prevent 12s blocking delay
+
+Root cause analysis:
+- After successful NETWORK_SILENCE/GATEWAY_PATH_SILENCE response
+- waiting_for_response flag was not cleared until AFTER wait_after_flash()
+- During the 30-second wait, next command's write_to_client() would check this flag
+- Finding waiting_for_response=true, would block in a loop for up to 12 seconds
+- This caused ~12 second gap between successful response and next TX command
+
+Solution:
+- Move 'waiting_for_response = false' to run BEFORE wait_after_flash()
+- This allows next command's write_to_client() to proceed immediately
+- Post-flash wait remains in place but doesn't block subsequent commands
+
+States fixed:
+- NETWORK_SILENCE: success path (line 4926)
+- GATEWAY_PATH_SILENCE: success path (line 4376)
+
+Build verified: SUCCESS with 0 errors"
